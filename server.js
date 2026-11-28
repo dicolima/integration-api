@@ -1,7 +1,7 @@
 import Fastify from 'fastify';
 import rateLimit from '@fastify/rate-limit';
 import pg from 'pg';
-import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
+import { randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 const { DATABASE_URL, ALMA_WEB_URL, ADMIN_USER, ADMIN_PASSWORD, PORT = 3200 } = process.env;
@@ -16,6 +16,7 @@ const pool = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMill
 const app = Fastify({ logger: true, disableRequestLogging: true, bodyLimit: 8192, genReqId: randomUUID });
 await app.register(rateLimit, { global: false });
 const dashboard = await readFile(new URL('./admin.html', import.meta.url), 'utf8');
+const loginPage = await readFile(new URL('./login.html', import.meta.url), 'utf8');
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const eventPattern = /^[a-z\d_-]{1,100}$/i;
 
@@ -220,17 +221,55 @@ machineRoute('/v1/prints/:printId/close', 'close', async req => {
 });
 
 const digest = value => createHash('sha256').update(value).digest();
-const adminDigest = digest('Basic ' + Buffer.from(ADMIN_USER + ':' + ADMIN_PASSWORD).toString('base64'));
-function admin(req, reply, done) {
-  reply.header('cache-control', 'no-store');
-  if (!timingSafeEqual(digest(req.headers.authorization ?? ''), adminDigest)) {
-    return reply.header('www-authenticate', 'Basic realm="Alma Integracao"').code(401).send({ error: 'Acesso restrito' });
-  }
-  done();
+const adminDigest = digest(JSON.stringify([ADMIN_USER, ADMIN_PASSWORD]));
+const sessionName = 'ima_admin';
+const sessionSeconds = 8 * 60 * 60;
+const signSession = value => createHmac('sha256', adminDigest).update(value).digest('hex');
+
+function hasAdminSession(req) {
+  const cookie = req.headers.cookie?.split(';').map(part => part.trim())
+    .find(part => part.startsWith(`${sessionName}=`));
+  const token = cookie?.slice(sessionName.length + 1);
+  const match = token?.match(/^(\d{10})\.([a-f0-9]{64})$/);
+  if (!match || Number(match[1]) <= Math.floor(Date.now() / 1000)) return false;
+  return timingSafeEqual(Buffer.from(match[2]), Buffer.from(signSession(match[1])));
 }
 
-const restricted = { preHandler: admin, config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
-app.get('/admin', restricted, (_, reply) => reply.type('text/html').send(dashboard));
+function adminCookie(req, value, maxAge) {
+  const secure = process.env.RENDER === 'true' || req.protocol === 'https' ||
+    !['localhost', '127.0.0.1', '::1', '[::1]'].includes(req.hostname);
+  return `${sessionName}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
+}
+
+app.get('/', (req, reply) => {
+  reply.header('cache-control', 'no-store');
+  if (hasAdminSession(req)) return reply.redirect('/admin');
+  return reply.type('text/html').send(loginPage);
+});
+app.post('/admin/login', { config: { rateLimit: { max: 8, timeWindow: '1 minute' } } }, (req, reply) => {
+  reply.header('cache-control', 'no-store');
+  const { username, password } = req.body ?? {};
+  if (typeof username !== 'string' || typeof password !== 'string' ||
+      !timingSafeEqual(digest(JSON.stringify([username, password])), adminDigest)) {
+    return reply.code(401).send({ error: 'Usuário ou senha inválidos.' });
+  }
+  const expires = String(Math.floor(Date.now() / 1000) + sessionSeconds);
+  return reply.header('set-cookie', adminCookie(req, `${expires}.${signSession(expires)}`, sessionSeconds)).send({ ok: true });
+});
+app.post('/admin/logout', (req, reply) => reply.header('cache-control', 'no-store')
+  .header('set-cookie', adminCookie(req, '', 0)).code(303).redirect('/'));
+app.get('/admin', (req, reply) => {
+  reply.header('cache-control', 'no-store');
+  if (!hasAdminSession(req)) return reply.redirect('/');
+  return reply.type('text/html').send(dashboard);
+});
+const restricted = {
+  async preHandler(req, reply) {
+    reply.header('cache-control', 'no-store');
+    if (!hasAdminSession(req)) return reply.code(401).send({ error: 'Sessão inválida ou expirada.' });
+  },
+  config: { rateLimit: { max: 60, timeWindow: '1 minute' } }
+};
 app.get('/admin/calls', restricted, async req => {
   const machine = req.query.machine;
   if (machine && !uuid.test(machine)) throw fault(400, 'INVALID_MACHINE_ID');

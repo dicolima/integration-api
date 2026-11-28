@@ -2,11 +2,13 @@
 <html lang="pt-BR">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Alma Integração | Chamadas</title>
+<title>IMA Integração | Chamadas</title>
 <style>
   * { box-sizing: border-box }
   body { margin: 0; background: #f5f7f6; color: #182823; font: 16px system-ui, sans-serif }
-  header { background: #16392d; color: white; padding: 18px max(5vw, 20px); font-weight: 650 }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: #16392d; color: white; padding: 14px max(5vw, 20px); font-weight: 650 }
+  header form { margin: 0 }
+  header button { border-color: #c4d6cd }
   main { max-width: 1300px; margin: 36px auto; padding: 0 24px }
   h1 { margin-bottom: 5px }
   form, nav { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 24px 0 }
@@ -25,7 +27,12 @@
   pre { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 210px; max-width: 350px;
     background: #edf3ef; border-radius: 6px; padding: 10px; margin: 8px 0 }
 </style>
-<header>Alma Integração</header>
+<header>
+  <span>IMA Integração</span>
+  <form action="/admin/logout" method="post" enctype="text/plain">
+    <button type="submit">Sair</button>
+  </form>
+</header>
 <main>
   <h1>Chamadas da integração</h1>
   <p>Confira a solicitação e a resposta de cada chamada. O ID da chamada permite localizar a mesma operação nas duas abas.</p>
@@ -33,7 +40,7 @@
     <button type="button" data-direction="IN" aria-pressed="true">Perfiladeira ↔ API</button>
     <button type="button" data-direction="OUT" aria-pressed="false">API ↔ Webservice</button>
   </nav>
-  <form>
+  <form id="filters">
     <label>ID da máquina <input id="machine" placeholder="Todas as máquinas"></label>
     <button>Filtrar e atualizar</button>
   </form>
@@ -66,7 +73,7 @@
     cell.append(details);
   }
   async function load(before) {
-    $('#next').disabled = $('#first').disabled = $('form button').disabled = true;
+    $('#next').disabled = $('#first').disabled = $('#filters button').disabled = true;
     const status = $('#status');
     status.className = '';
     status.textContent = 'Carregando…';
@@ -77,6 +84,7 @@
       if (filter) params.set('machine', filter);
       if (before) params.set('before', before);
       const response = await fetch('/admin/calls?' + params);
+      if (response.status === 401) return window.location.replace('/');
       if (!response.ok) throw new Error(response.status === 400 ? 'Confira o ID da máquina.' : 'Não foi possível consultar as chamadas.');
       const data = await response.json();
       const rows = data.calls.map(call => {
@@ -104,10 +112,10 @@
     } finally {
       for (const tab of tabs) tab.disabled = false;
       $('#next').disabled = !next;
-      $('#first').disabled = $('form button').disabled = false;
+      $('#first').disabled = $('#filters button').disabled = false;
     }
   }
-  $('form').onsubmit = event => {
+  $('#filters').onsubmit = event => {
     event.preventDefault();
     filter = $('#machine').value.trim();
     load();

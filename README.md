@@ -1,4 +1,4 @@
-# Alma Integração
+# IMA Integração
 
 Serviço Node.js 22+ independente. Crie o banco vazio **alma_integracao_db** no pgAdmin. Use esta pasta como raiz do serviço, copie .env.example para .env, preencha as variáveis e execute:
 
@@ -8,7 +8,7 @@ npm run db:migrate
 npm start
 ```
 
-A migração cria e atualiza as tabelas de impressões, eventos e auditoria. O painel /admin usa o usuário e a senha do ambiente. Publique o serviço atrás de HTTPS. O endpoint /health verifica a conexão. O painel tem abas para as duas conexões e permite filtrar por máquina, abrir os JSONs e correlacionar chamadas pelo ID da requisição. A auditoria guarda apenas campos conhecidos do protocolo e exclui os cabeçalhos, credenciais e campos livres. Chamadas anteriores à migração não têm JSON registrado.
+A migração cria e atualiza as tabelas de impressões, eventos e auditoria. Abra a página inicial (`/`) e entre com `ADMIN_USER` e `ADMIN_PASSWORD`. O acesso é exclusivo do administrador configurado no ambiente. Após o login, o painel fica em `/admin`. A sessão expira após oito horas e pode ser encerrada no botão **Sair**. Publique o serviço atrás de HTTPS. O endpoint `/health` verifica a conexão. O painel tem abas para as duas conexões e permite filtrar por máquina, abrir os JSONs e correlacionar chamadas pelo ID da requisição. A auditoria guarda apenas campos conhecidos do protocolo e exclui os cabeçalhos, credenciais e campos livres. Chamadas anteriores à migração não têm JSON registrado.
 
 ## Protocolo da perfiladeira
 
