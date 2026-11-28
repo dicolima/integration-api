@@ -1,0 +1,267 @@
+import Fastify from 'fastify';
+import rateLimit from '@fastify/rate-limit';
+import pg from 'pg';
+import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+
+const { DATABASE_URL, ALMA_WEB_URL, ADMIN_USER, ADMIN_PASSWORD, PORT = 3200 } = process.env;
+if (!DATABASE_URL || !ALMA_WEB_URL || !ADMIN_USER || ADMIN_PASSWORD?.length < 16 || !ADMIN_PASSWORD) {
+  throw new Error('Configure DATABASE_URL, ALMA_WEB_URL, ADMIN_USER e ADMIN_PASSWORD (16 caracteres ou mais).');
+}
+const base = new URL(ALMA_WEB_URL);
+if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname))) {
+  throw new Error('ALMA_WEB_URL deve usar HTTPS ou HTTP local.');
+}
+const pool = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMillis: 3000 });
+const app = Fastify({ logger: true, disableRequestLogging: true, bodyLimit: 8192, genReqId: randomUUID });
+await app.register(rateLimit, { global: false });
+const dashboard = await readFile(new URL('./admin.html', import.meta.url), 'utf8');
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const eventPattern = /^[a-z\d_-]{1,100}$/i;
+
+function fault(statusCode, code, message = code) {
+  return Object.assign(new Error(message), { statusCode, publicCode: code });
+}
+
+function amount(value, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw fault(400, 'INVALID_METERS');
+  const mm = Math.round(value * 1000);
+  if (mm < 1 || mm > max || Math.abs(value * 1000 - mm) > 0.000001) {
+    throw fault(400, 'INVALID_METERS');
+  }
+  return mm;
+}
+
+// Guarda apenas campos do protocolo. Cabeçalhos e campos livres ficam de fora.
+function auditJson(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const result = {};
+  for (const key of ['requestedMeters','consumedMeters','meters','remainingMeters','balanceMeters',
+    'authorized','allowed','accepted','duplicate','closed']) {
+    if (typeof value[key] === 'boolean' || Number.isFinite(value[key])) result[key] = value[key];
+  }
+  for (const key of ['machineId','printId','requestId']) {
+    if (typeof value[key] === 'string' && uuid.test(value[key])) result[key] = value[key];
+  }
+  if (typeof value.eventId === 'string' && /^[a-z\d_:-]{1,140}$/i.test(value.eventId)) {
+    result.eventId = value.eventId;
+  }
+  if (typeof value.code === 'string' && /^[A-Z_]{1,60}$/.test(value.code)) result.code = value.code;
+  if (value.message === 'Saldo insuficiente') result.message = value.message;
+  if (value.source?.system === 'integration-api' && typeof value.source.printId === 'string' && uuid.test(value.source.printId)) {
+    result.source = { system: 'integration-api', printId: value.source.printId };
+  }
+  return result;
+}
+
+async function audit(req, direction, operation, status, started, sent, received) {
+  try {
+    await pool.query(
+      'INSERT INTO integration_calls(request_id,direction,operation,machine_id,print_id,status,duration_ms,result_code,request_json,response_json) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',
+      [req.id, direction, operation, req.machineId, req.printId, status, Math.max(0, Math.round(performance.now() - started)),
+        direction === 'IN' ? req.resultCode : null, auditJson(sent), auditJson(received)]
+    );
+  } catch {
+    req.log.error({ requestId: req.id }, 'Falha ao registrar chamada');
+  }
+}
+
+async function remote(req, operation, payload) {
+  const started = performance.now();
+  let status = 502;
+  let received;
+  try {
+    const response = await fetch(new URL('/api/machines/' + operation, base), {
+      method: payload ? 'POST' : 'GET',
+      headers: {
+        'x-machine-id': req.machineId,
+        'x-machine-key': req.machineKey,
+        ...(payload ? { 'content-type': 'application/json' } : {})
+      },
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(3500),
+      redirect: 'error'
+    });
+    status = response.status;
+    received = await response.json().catch(() => null);
+    if (status === 401 || status === 403) throw fault(status, 'MACHINE_REJECTED');
+    if (status === 409 && operation === 'consume') throw fault(409, 'INSUFFICIENT_BALANCE', 'Saldo insuficiente');
+    if (!response.ok) throw fault(502, 'WEBSERVICE_UNAVAILABLE');
+    if (!received) throw fault(502, 'INVALID_WEBSERVICE_RESPONSE');
+    return received;
+  } catch (error) {
+    throw error.publicCode ? error : fault(502, 'WEBSERVICE_UNAVAILABLE');
+  } finally {
+    await audit(req, 'OUT', operation, status, started, payload, received);
+  }
+}
+
+async function balance(req) {
+  const result = await remote(req, 'balance');
+  if (!Number.isFinite(result.balanceMeters) || result.balanceMeters < 0) {
+    throw fault(502, 'INVALID_WEBSERVICE_BALANCE');
+  }
+  return result.balanceMeters;
+}
+
+async function withPrint(req, action) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [print] } = await client.query(
+      'SELECT * FROM integration_prints WHERE id=$1 AND machine_id=$2 FOR UPDATE',
+      [req.printId, req.machineId]
+    );
+    if (!print) throw fault(404, 'PRINT_NOT_FOUND');
+    const result = await action(client, print);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+function machineRoute(path, operation, handler) {
+  app.post(path, {
+    config: { rateLimit: { max: 360, timeWindow: '1 minute' } },
+    onSend: async (req, _reply, payload) => {
+      if (typeof payload === 'string') {
+        try { req.auditResponse = JSON.parse(payload); } catch { /* Resposta sem JSON. */ }
+      }
+      return payload;
+    },
+    onResponse: (req, reply) => audit(req, 'IN', operation, reply.statusCode,
+      performance.now() - reply.elapsedTime, req.body, req.auditResponse)
+  }, async (req, reply) => {
+    reply.header('cache-control', 'no-store').header('x-request-id', req.id);
+    const id = req.headers['x-machine-id'] ?? req.body?.machineId;
+    const auth = req.headers.authorization;
+    if (typeof id !== 'string' || !uuid.test(id)) throw fault(400, 'INVALID_MACHINE_ID');
+    if (req.body?.machineId != null && req.body.machineId !== id) throw fault(400, 'MACHINE_ID_MISMATCH');
+    if (typeof auth !== 'string' || !/^Bearer [\w-]{20,200}$/.test(auth)) throw fault(401, 'UNAUTHORIZED');
+    req.machineId = id.toLowerCase();
+    req.machineKey = auth.slice(7);
+    if (req.params?.printId) {
+      if (!uuid.test(req.params.printId)) throw fault(400, 'INVALID_PRINT_ID');
+      req.printId = req.params.printId;
+    }
+    const result = await handler(req, reply);
+    req.resultCode = result.code ?? (result.authorized ? 'AUTHORIZED' : result.accepted ? 'ACCEPTED' : result.closed ? 'CLOSED' : 'OK');
+    return result;
+  });
+}
+
+machineRoute('/v1/print-authorizations', 'authorize', async req => {
+  const mm = amount(req.body?.requestedMeters, 100_000_000);
+  if (await balance(req) < mm / 1000) {
+    return { authorized: false, code: 'INSUFFICIENT_BALANCE', message: 'Saldo insuficiente' };
+  }
+  req.printId = randomUUID();
+  await pool.query('INSERT INTO integration_prints(id,machine_id,requested_mm) VALUES($1,$2,$3)',
+    [req.printId, req.machineId, mm]);
+  return { authorized: true, printId: req.printId };
+});
+
+machineRoute('/v1/balance', 'balance', async req => ({
+  balanceMeters: await balance(req)
+}));
+
+machineRoute('/v1/prints/:printId/consumption', 'consume', async req => {
+  const { eventId, consumedMeters } = req.body ?? {};
+  if (typeof eventId !== 'string' || !eventPattern.test(eventId)) throw fault(400, 'INVALID_EVENT_ID');
+  const mm = amount(consumedMeters, 1000);
+  // Valida a credencial mesmo se o evento já estiver confirmado localmente.
+  await balance(req);
+  const pending = await withPrint(req, async (client, print) => {
+    const { rows: [event] } = await client.query(
+      'SELECT mm,confirmed_at FROM integration_events WHERE print_id=$1 AND event_id=$2', [req.printId, eventId]
+    );
+    if (event) {
+      if (event.mm !== mm) throw fault(409, 'EVENT_PAYLOAD_MISMATCH');
+      return !event.confirmed_at;
+    }
+    if (print.closed_at) throw fault(409, 'PRINT_CLOSED');
+    const { rows: [total] } = await client.query(
+      'SELECT COALESCE(sum(mm),0) AS mm FROM integration_events WHERE print_id=$1', [req.printId]
+    );
+    if (Number(total.mm) + mm > Number(print.requested_mm)) throw fault(409, 'AUTHORIZED_METERS_EXCEEDED');
+    await client.query('INSERT INTO integration_events(print_id,event_id,mm) VALUES($1,$2,$3)',
+      [req.printId, eventId, mm]);
+    return true;
+  });
+  if (pending) {
+    const result = await remote(req, 'consume', {
+      eventId: req.printId + ':' + eventId,
+      meters: mm / 1000,
+      source: { system: 'integration-api', printId: req.printId }
+    });
+    if (result.accepted !== true) throw fault(502, 'DEBIT_NOT_CONFIRMED');
+    await pool.query('UPDATE integration_events SET confirmed_at=now() WHERE print_id=$1 AND event_id=$2 AND confirmed_at IS NULL',
+      [req.printId, eventId]);
+    if (Number.isFinite(result.balanceMeters) && result.balanceMeters >= 0) {
+      return { accepted: true, remainingMeters: result.balanceMeters };
+    }
+  }
+  return { accepted: true, remainingMeters: await balance(req) };
+});
+
+machineRoute('/v1/prints/:printId/close', 'close', async req => {
+  await balance(req);
+  return withPrint(req, async (client, print) => {
+    const pending = await client.query('SELECT 1 FROM integration_events WHERE print_id=$1 AND confirmed_at IS NULL LIMIT 1',
+      [req.printId]);
+    if (pending.rowCount) throw fault(409, 'PENDING_CONSUMPTION');
+    if (!print.closed_at) await client.query('UPDATE integration_prints SET closed_at=now() WHERE id=$1', [req.printId]);
+    return { closed: true };
+  });
+});
+
+const digest = value => createHash('sha256').update(value).digest();
+const adminDigest = digest('Basic ' + Buffer.from(ADMIN_USER + ':' + ADMIN_PASSWORD).toString('base64'));
+function admin(req, reply, done) {
+  reply.header('cache-control', 'no-store');
+  if (!timingSafeEqual(digest(req.headers.authorization ?? ''), adminDigest)) {
+    return reply.header('www-authenticate', 'Basic realm="Alma Integracao"').code(401).send({ error: 'Acesso restrito' });
+  }
+  done();
+}
+
+const restricted = { preHandler: admin, config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
+app.get('/admin', restricted, (_, reply) => reply.type('text/html').send(dashboard));
+app.get('/admin/calls', restricted, async req => {
+  const machine = req.query.machine;
+  if (machine && !uuid.test(machine)) throw fault(400, 'INVALID_MACHINE_ID');
+  const before = req.query.before || null;
+  const direction = req.query.direction || null;
+  if (direction && !['IN','OUT'].includes(direction)) throw fault(400, 'INVALID_DIRECTION');
+  if (before && !/^\d{1,18}$/.test(before)) throw fault(400, 'INVALID_CURSOR');
+  const { rows } = await pool.query(
+    'SELECT * FROM integration_calls WHERE ($1::uuid IS NULL OR machine_id=$1) AND ($2::bigint IS NULL OR id<$2) AND ($3::text IS NULL OR direction=$3) ORDER BY id DESC LIMIT 101',
+    [machine || null, before, direction]
+  );
+  const more = rows.length > 100;
+  const calls = rows.slice(0, 100);
+  return { calls, next: more ? calls.at(-1).id : null };
+});
+app.get('/health', async () => {
+  await pool.query('SELECT 1');
+  return { ok: true };
+});
+app.setErrorHandler((error, req, reply) => {
+  req.resultCode = error.publicCode ?? 'REQUEST_FAILED';
+  if (!error.publicCode && (!error.statusCode || error.statusCode >= 500)) {
+    req.log.error({ requestId: req.id }, 'Erro interno na integração');
+  }
+  reply.code(error.statusCode || 500).send({
+    authorized: false, accepted: false,
+    code: error.publicCode || (error.statusCode === 429 ? 'RATE_LIMIT' : error.statusCode === 400 ? 'INVALID_REQUEST' : 'REQUEST_FAILED'),
+    ...(error.publicCode ? { message: error.message } : {}),
+    requestId: req.id
+  });
+});
+app.addHook('onClose', () => pool.end());
+await pool.query('SELECT 1 FROM integration_calls LIMIT 0');
+await app.listen({ port: Number(PORT), host: '0.0.0.0' });

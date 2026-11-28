@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alma Integração | Chamadas</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f5f7f6; color: #182823; font: 16px system-ui, sans-serif }
+  header { background: #16392d; color: white; padding: 18px max(5vw, 20px); font-weight: 650 }
+  main { max-width: 1300px; margin: 36px auto; padding: 0 24px }
+  h1 { margin-bottom: 5px }
+  form, nav { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 24px 0 }
+  label { display: grid; gap: 6px }
+  input, button { padding: 9px 12px; border: 1px solid #aabbb3; border-radius: 6px; font: inherit }
+  input { width: min(370px, 75vw) }
+  button { background: #16392d; color: white; cursor: pointer }
+  button:disabled { opacity: .55; cursor: default }
+  .table { overflow: auto; background: white; border: 1px solid #d8e1dd; border-radius: 8px }
+  table { width: 100%; border-collapse: collapse; white-space: nowrap }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e1e7e4 }
+  th { background: #eaf0ed }
+  .error { color: #a42624 }
+  .tabs button[aria-pressed="false"] { background: white; color: #16392d }
+  summary { cursor: pointer; color: #16392d; font-weight: 600 }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 210px; max-width: 350px;
+    background: #edf3ef; border-radius: 6px; padding: 10px; margin: 8px 0 }
+</style>
+<header>Alma Integração</header>
+<main>
+  <h1>Chamadas da integração</h1>
+  <p>Confira a solicitação e a resposta de cada chamada. O ID da chamada permite localizar a mesma operação nas duas abas.</p>
+  <nav class="tabs" aria-label="Conexões">
+    <button type="button" data-direction="IN" aria-pressed="true">Perfiladeira ↔ API</button>
+    <button type="button" data-direction="OUT" aria-pressed="false">API ↔ Webservice</button>
+  </nav>
+  <form>
+    <label>ID da máquina <input id="machine" placeholder="Todas as máquinas"></label>
+    <button>Filtrar e atualizar</button>
+  </form>
+  <p id="status" role="status"></p>
+  <div class="table"><table>
+    <thead><tr><th>Data e hora</th><th>Operação</th><th>HTTP</th><th>Resultado</th><th>Solicitação</th><th>Resposta</th><th>Tempo</th><th>Máquina</th><th>Impressão</th><th>ID da chamada</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+  <nav><button id="first" type="button">Mais recentes</button><button id="next" type="button" disabled>Mais antigas</button></nav>
+</main>
+<script>
+  const $ = selector => document.querySelector(selector);
+  let next = null;
+  let filter = '';
+  let direction = 'IN';
+  const tabs = [...document.querySelectorAll('[data-direction]')];
+  const operationNames = { authorize: 'Autorização', consume: 'Consumo', balance: 'Saldo', close: 'Encerramento' };
+  function jsonCell(row, value) {
+    const cell = row.insertCell();
+    if (value == null) {
+      cell.textContent = 'Sem JSON registrado';
+      return;
+    }
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    const pre = document.createElement('pre');
+    summary.textContent = 'Ver JSON';
+    pre.textContent = JSON.stringify(value, null, 2);
+    details.append(summary, pre);
+    cell.append(details);
+  }
+  async function load(before) {
+    $('#next').disabled = $('#first').disabled = $('form button').disabled = true;
+    const status = $('#status');
+    status.className = '';
+    status.textContent = 'Carregando…';
+    for (const tab of tabs) tab.disabled = true;
+    try {
+      const params = new URLSearchParams();
+      params.set('direction', direction);
+      if (filter) params.set('machine', filter);
+      if (before) params.set('before', before);
+      const response = await fetch('/admin/calls?' + params);
+      if (!response.ok) throw new Error(response.status === 400 ? 'Confira o ID da máquina.' : 'Não foi possível consultar as chamadas.');
+      const data = await response.json();
+      const rows = data.calls.map(call => {
+        const row = document.createElement('tr');
+        for (const value of [new Date(call.created_at).toLocaleString('pt-BR'),
+          operationNames[call.operation] ?? call.operation, call.status, call.result_code]) {
+          row.insertCell().textContent = value ?? '—';
+        }
+        jsonCell(row, call.request_json);
+        jsonCell(row, call.response_json);
+        for (const value of [call.duration_ms + ' ms', call.machine_id, call.print_id, call.request_id]) {
+          row.insertCell().textContent = value ?? '—';
+        }
+        if (call.status >= 400) row.cells[2].className = 'error';
+        return row;
+      });
+      $('tbody').replaceChildren(...rows);
+      next = data.next;
+      status.textContent = rows.length ? rows.length + ' chamadas nesta página' : 'Nenhuma chamada encontrada.';
+    } catch (error) {
+      status.className = 'error';
+      status.textContent = error.message;
+      next = null;
+      $('tbody').replaceChildren();
+    } finally {
+      for (const tab of tabs) tab.disabled = false;
+      $('#next').disabled = !next;
+      $('#first').disabled = $('form button').disabled = false;
+    }
+  }
+  $('form').onsubmit = event => {
+    event.preventDefault();
+    filter = $('#machine').value.trim();
+    load();
+  };
+  $('#first').onclick = () => load();
+  $('#next').onclick = () => load(next);
+  for (const tab of tabs) tab.onclick = () => {
+    direction = tab.dataset.direction;
+    for (const item of tabs) item.setAttribute('aria-pressed', String(item === tab));
+    load();
+  };
+  load();
+</script>
+</html>
