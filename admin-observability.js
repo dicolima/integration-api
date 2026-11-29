@@ -9,6 +9,7 @@
   let map;
   let markers;
   let locations = [];
+  let mobileLocations = [];
   let loadingLocations = false;
   let loadingObservability = false;
 
@@ -153,7 +154,19 @@
           radius: 8, color: '#16392d', weight: 2, fillColor: '#38a27c', fillOpacity: 0.9
         }).bindPopup(popup).addTo(markers);
       }
-      const bounds = L.latLngBounds(locations.map(machine => [machine.latitude, machine.longitude]));
+      for (const mobile of mobileLocations) {
+        const popup = document.createElement('div');
+        popup.className = 'map-popup';
+        const title = document.createElement('strong');
+        const description = document.createElement('p');
+        title.textContent = mobile.customer_name || mobile.machine_id;
+        description.textContent = `Celular na aprovação · ${mobile.machine_id} · ${date(mobile.captured_at)} · precisão ${number(mobile.accuracy_m)} m`;
+        popup.append(title, description);
+        L.circleMarker([mobile.latitude, mobile.longitude], {
+          radius: 8, color: '#144985', weight: 2, fillColor: '#4798e5', fillOpacity: 0.9
+        }).bindPopup(popup).addTo(markers);
+      }
+      const bounds = L.latLngBounds([...locations, ...mobileLocations].map(machine => [machine.latitude, machine.longitude]));
       if (bounds.isValid()) map.fitBounds(bounds, { maxZoom: 12, padding: [30, 30] });
     } catch (error) {
       message('#map-status', error.message, true);
@@ -165,8 +178,11 @@
     loadingLocations = true;
     $('#reload-map').disabled = true;
     try {
-      const { machines, truncated } = await request('/admin/machine-locations');
+      const [{ machines, truncated }, mobile] = await Promise.all([
+        request('/admin/machine-locations'), request('/admin/mobile-locations')
+      ]);
       locations = machines;
+      mobileLocations = mobile.locations;
       $('#location-list').replaceChildren(...machines.map(machine => {
         const item = row([machine.customer_name, machine.machine_id, machine.latitude,
           machine.longitude, date(machine.last_seen_at)]);
@@ -178,7 +194,7 @@
         return item;
       }));
       message('#map-status', truncated ? 'Exibindo as primeiras 1.000 localizações.' :
-        machines.length ? '' : 'Nenhuma localização cadastrada.');
+        machines.length || mobileLocations.length ? '' : 'Nenhuma localização cadastrada.');
       await drawMap();
     } catch (error) {
       message('#map-status', error.message, true);

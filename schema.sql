@@ -38,4 +38,22 @@ CREATE TABLE IF NOT EXISTS integration_machine_locations (
   longitude double precision NOT NULL CHECK (longitude BETWEEN -180 AND 180),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS integration_mobile_approvals (
+  id uuid PRIMARY KEY,
+  machine_id uuid NOT NULL,
+  machine_key_hash char(64) NOT NULL,
+  requested_mm bigint NOT NULL CHECK (requested_mm > 0),
+  expires_at timestamptz NOT NULL,
+  approved_at timestamptz,
+  consumed_at timestamptz,
+  print_id uuid REFERENCES integration_prints(id),
+  latitude double precision CHECK (latitude BETWEEN -90 AND 90),
+  longitude double precision CHECK (longitude BETWEEN -180 AND 180),
+  accuracy_m double precision CHECK (accuracy_m >= 0),
+  captured_at timestamptz,
+  customer_name text
+);
+ALTER TABLE integration_mobile_approvals ADD COLUMN IF NOT EXISTS customer_name text;
+CREATE INDEX IF NOT EXISTS integration_mobile_approvals_machine_idx
+  ON integration_mobile_approvals(machine_id, approved_at DESC) WHERE approved_at IS NOT NULL;
 COMMIT;

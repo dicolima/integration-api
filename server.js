@@ -3,6 +3,7 @@ import rateLimit from '@fastify/rate-limit';
 import pg from 'pg';
 import { randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import QRCode from 'qrcode';
 
 const { DATABASE_URL, ALMA_WEB_URL, ADMIN_USER, ADMIN_PASSWORD, PORT = 3200 } = process.env;
 if (!DATABASE_URL || !ALMA_WEB_URL || !ADMIN_USER || ADMIN_PASSWORD?.length < 16 || !ADMIN_PASSWORD) {
@@ -20,6 +21,9 @@ const dashboardObservability = await readFile(new URL('./admin-observability.js'
 const loginPage = await readFile(new URL('./login.html', import.meta.url), 'utf8');
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const eventPattern = /^[a-z\d_-]{1,100}$/i;
+const qrRequiredMachines = new Set((process.env.IMA_QR_REQUIRED_MACHINES ?? '').split(',')
+  .map(value => value.trim().toLowerCase()).filter(Boolean));
+if ([...qrRequiredMachines].some(id => !uuid.test(id))) throw new Error('UUID inválido em IMA_QR_REQUIRED_MACHINES.');
 
 function fault(statusCode, code, message = code) {
   return Object.assign(new Error(message), { statusCode, publicCode: code });
@@ -156,12 +160,99 @@ function machineRoute(path, operation, handler) {
   });
 }
 
+const keyHash = key => createHash('sha256').update(key).digest('hex');
+
+machineRoute('/v1/mobile-challenges', 'mobile_challenge', async req => {
+  const mm = amount(req.body?.requestedMeters, 100_000_000);
+  await balance(req);
+  const id = randomUUID();
+  const qr = QRCode.create(`ima:approve:${id}`, { errorCorrectionLevel: 'M' }).modules;
+  const { rows: [challenge] } = await pool.query(`INSERT INTO integration_mobile_approvals
+    (id,machine_id,machine_key_hash,requested_mm,expires_at) VALUES($1,$2,$3,$4,now()+interval '3 minutes')
+    RETURNING expires_at`, [id, req.machineId, keyHash(req.machineKey), mm]);
+  return { challengeId: id, expiresAt: challenge.expires_at, qrSize: qr.size, qrCells: Array.from(qr.data).join('') };
+});
+
+machineRoute('/v1/mobile-challenges/status', 'mobile_status', async req => {
+  const id = req.body?.challengeId;
+  if (typeof id !== 'string' || !uuid.test(id)) throw fault(400, 'INVALID_CHALLENGE');
+  const { rows: [challenge] } = await pool.query(`SELECT approved_at, consumed_at, expires_at <= now() AS expired
+    FROM integration_mobile_approvals WHERE id=$1 AND machine_id=$2 AND machine_key_hash=$3`,
+    [id, req.machineId, keyHash(req.machineKey)]);
+  if (!challenge) throw fault(404, 'CHALLENGE_NOT_FOUND');
+  return { state: challenge.consumed_at ? 'used' : challenge.expired ? 'expired' : challenge.approved_at ? 'approved' : 'pending' };
+});
+
+async function appChallenge(req, reply) {
+  reply.header('cache-control', 'no-store');
+  const { id } = req.params;
+  if (!uuid.test(id)) throw fault(400, 'INVALID_CHALLENGE');
+  const session = req.headers.authorization?.match(/^Bearer ([A-Za-z0-9_.-]{20,2048})$/)?.[1];
+  if (!session) throw fault(401, 'LOGIN_REQUIRED');
+  const { rows: [challenge] } = await pool.query(`SELECT machine_id, requested_mm,
+    approved_at, consumed_at, expires_at <= now() AS expired FROM integration_mobile_approvals WHERE id=$1`, [id]);
+  if (!challenge) throw fault(404, 'CHALLENGE_NOT_FOUND');
+  const endpoint = new URL(`/api/mobile/production-access/${challenge.machine_id}`, base);
+  let response;
+  try {
+    response = await fetch(endpoint, { headers: { authorization: `Bearer ${session}` },
+      redirect: 'error', signal: AbortSignal.timeout(5000) });
+  } catch {
+    throw fault(502, 'WEBSERVICE_UNAVAILABLE');
+  }
+  if (response.status === 401) throw fault(401, 'LOGIN_REQUIRED');
+  if (response.status === 403) throw fault(403, 'MACHINE_NOT_OWNED');
+  if (!response.ok) throw fault(502, 'WEBSERVICE_UNAVAILABLE');
+  const owner = await response.json().catch(() => null);
+  const machine = owner?.machines?.find?.(item => item?.id === challenge.machine_id);
+  if (typeof machine?.name !== 'string') throw fault(403, 'MACHINE_NOT_OWNED');
+  if (challenge.expired || challenge.consumed_at) throw fault(410, 'CHALLENGE_EXPIRED');
+  return { challenge, machine, ownerName: typeof owner?.customer?.name === 'string' ? owner.customer.name.slice(0, 160) : null };
+}
+
+const mobileLimit = { config: { rateLimit: { max: 90, timeWindow: '1 minute' } } };
+app.get('/v1/mobile/approvals/:id', mobileLimit, async (req, reply) => {
+  const { challenge, machine } = await appChallenge(req, reply);
+  return { machine, requestedMeters: Number(challenge.requested_mm) / 1000, approved: Boolean(challenge.approved_at) };
+});
+app.post('/v1/mobile/approvals/:id', mobileLimit, async (req, reply) => {
+  const { challenge, ownerName } = await appChallenge(req, reply);
+  if (challenge.approved_at) return { approved: true };
+  const { latitude, longitude, accuracyMeters, capturedAt } = req.body ?? {};
+  const fixTime = typeof capturedAt === 'string' ? Date.parse(capturedAt) : NaN;
+  const age = Date.now() - fixTime;
+  if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 || !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+      !Number.isFinite(accuracyMeters) || accuracyMeters < 0 || accuracyMeters > 10000 ||
+      !Number.isFinite(age) || age > 60000 || age < -15000) throw fault(400, 'LOCATION_REQUIRED');
+  const result = await pool.query(`UPDATE integration_mobile_approvals SET approved_at=now(),
+    latitude=$2, longitude=$3, accuracy_m=$4, captured_at=$5, customer_name=$6 WHERE id=$1 AND approved_at IS NULL
+    AND consumed_at IS NULL AND expires_at>now() RETURNING id`,
+    [req.params.id, latitude, longitude, accuracyMeters, new Date(fixTime), ownerName]);
+  if (!result.rowCount) throw fault(409, 'CHALLENGE_CHANGED');
+  return { approved: true };
+});
+
 machineRoute('/v1/print-authorizations', 'authorize', async req => {
   const mm = amount(req.body?.requestedMeters, 100_000_000);
+  const challenge = req.body?.challengeId;
+  if (challenge == null && qrRequiredMachines.has(req.machineId)) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
+  if (challenge != null && (typeof challenge !== 'string' || !uuid.test(challenge))) throw fault(400, 'INVALID_CHALLENGE');
   if (await balance(req) < mm / 1000) {
     return { authorized: false, code: 'INSUFFICIENT_BALANCE', message: 'Saldo insuficiente' };
   }
   req.printId = randomUUID();
+  if (challenge != null) {
+    const { rows: [created] } = await pool.query(`WITH approved_challenge AS (
+      SELECT id FROM integration_mobile_approvals WHERE id=$4 AND machine_id=$2 AND requested_mm=$3
+        AND machine_key_hash=$5 AND approved_at IS NOT NULL AND consumed_at IS NULL AND expires_at>now() FOR UPDATE
+    ), created AS (
+      INSERT INTO integration_prints(id,machine_id,requested_mm) SELECT $1,$2,$3 FROM approved_challenge RETURNING id
+    ) UPDATE integration_mobile_approvals SET consumed_at=now(), print_id=created.id
+      FROM created WHERE integration_mobile_approvals.id=$4 RETURNING created.id`,
+    [req.printId, req.machineId, mm, challenge, keyHash(req.machineKey)]);
+    if (!created) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
+    return { authorized: true, printId: req.printId };
+  }
   await pool.query('INSERT INTO integration_prints(id,machine_id,requested_mm) VALUES($1,$2,$3)',
     [req.printId, req.machineId, mm]);
   return { authorized: true, printId: req.printId };
@@ -304,6 +395,13 @@ app.get('/admin/machine-locations', restricted, async () => {
       AND c.status BETWEEN 200 AND 299 ORDER BY c.id DESC LIMIT 1) AS last_seen_at
     FROM integration_machine_locations m ORDER BY customer_name, machine_id LIMIT 1001`);
   return { machines: rows.slice(0, 1000), truncated: rows.length > 1000 };
+});
+
+app.get('/admin/mobile-locations', restricted, async () => {
+  const { rows } = await pool.query(`SELECT DISTINCT ON (machine_id) machine_id, customer_name, latitude,
+    longitude, accuracy_m, approved_at, captured_at FROM integration_mobile_approvals
+    WHERE approved_at IS NOT NULL AND latitude IS NOT NULL ORDER BY machine_id, approved_at DESC LIMIT 1000`);
+  return { locations: rows };
 });
 
 app.put('/admin/machine-locations/:id', restricted, async req => {

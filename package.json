@@ -2,7 +2,17 @@
   "name": "alma-integration-api",
   "private": true,
   "type": "module",
-  "scripts": {"start":"node --env-file-if-exists=.env server.js","db:migrate":"node --env-file-if-exists=.env migrate.js"},
-  "engines": {"node":">=22"},
-  "dependencies": {"fastify":"^5.6.2","@fastify/rate-limit":"^10.3.0","pg":"^8.16.3"}
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "db:migrate": "node --env-file-if-exists=.env migrate.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "^10.3.0",
+    "fastify": "^5.6.2",
+    "pg": "^8.16.3",
+    "qrcode": "1.5.4"
+  }
 }

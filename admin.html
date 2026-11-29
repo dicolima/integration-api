@@ -91,7 +91,7 @@
   </section>
   <section id="machines-panel" hidden>
     <h1>Mapa de máquinas</h1>
-    <p>A localização é cadastrada manualmente por UUID. O último contato vem da auditoria da API.</p>
+    <p>Verde indica o local cadastrado. Azul indica onde estava o celular na última aprovação por QR. O último contato vem da auditoria da API.</p>
     <form id="map-form">
       <label>UUID da máquina <input id="location-id" required maxlength="36"></label>
       <label>Nome do cliente <input id="location-customer" required maxlength="160"></label>
@@ -117,7 +117,8 @@
   let outcome = '';
   let direction = 'IN';
   const tabs = [...document.querySelectorAll('[data-direction]')];
-  const operationNames = { authorize: 'Autorização', consume: 'Consumo', balance: 'Saldo', close: 'Encerramento' };
+  const operationNames = { authorize: 'Autorização', consume: 'Consumo', balance: 'Saldo', close: 'Encerramento',
+    mobile_challenge: 'QR de liberação', mobile_status: 'Estado da liberação móvel' };
   function jsonCell(row, value) {
     const cell = row.insertCell();
     if (value == null) {

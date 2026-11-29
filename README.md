@@ -20,6 +20,16 @@ Inclua `admin-observability.js` no repositório e execute `npm run db:migrate` a
 
 ## Protocolo da perfiladeira
 
+### Aprovação pelo app Android
+
+Para habilitar a exigência no servidor, defina `IMA_QR_REQUIRED_MACHINES` com os UUIDs das máquinas piloto, separados por vírgula. Os outros UUIDs mantêm o protocolo de autorização atual. O webservice oferece `GET /api/me/production-access` para a tela de máquinas, `POST /api/me/mobile-token` para emitir o token móvel e `GET /api/mobile/production-access/{machineId}` para validar o token e a titularidade da máquina.
+
+1. O cliente da máquina chama `POST /v1/mobile-challenges` com `{"requestedMeters":2.5}` e os mesmos cabeçalhos das rotas da máquina. Recebe `challengeId`, `expiresAt`, `qrSize` e `qrCells`. A matriz é um texto de zeros e uns em ordem de linhas, sem margem. Exiba uma margem branca de quatro módulos.
+2. O app lê a carga `ima:approve:<challengeId>`, consulta `GET /v1/mobile/approvals/{id}` e, após confirmação, envia `POST /v1/mobile/approvals/{id}` com `latitude`, `longitude`, `accuracyMeters` e `capturedAt` em ISO 8601. Nessas duas rotas o app usa `Authorization: Bearer <token móvel do webservice>`, limitado à aprovação e com validade de cinco minutos. A API confirma a titularidade no webservice.
+3. A máquina consulta `POST /v1/mobile-challenges/status` com `challengeId` e a credencial da máquina. Quando `state` for `approved`, envia `challengeId` e a mesma metragem em `/v1/print-authorizations`. A aprovação expira em três minutos e só pode criar um lote. A API ainda verifica o saldo antes de emitir o `printId`.
+
+O painel mostra em azul a posição do telefone na última aprovação. As coordenadas ficam no banco da integração e os cabeçalhos de autenticação ficam fora da auditoria. O QR e a posição do celular fornecem evidências da aprovação, sem verificar proximidade física com a máquina.
+
 Envie JSON com Content-Type application/json. Use Authorization Bearer com a chave cadastrada no webservice e x-machine-id com o UUID da máquina em cada chamada. Na autorização, machineId também pode ser enviado no JSON.
 
 | Chamada POST | Corpo | Resultado |
