@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS integration_mobile_approvals (
   id uuid PRIMARY KEY,
   machine_id uuid NOT NULL,
   machine_key_hash char(64) NOT NULL,
-  requested_mm bigint NOT NULL CHECK (requested_mm > 0),
+  requested_mm bigint CHECK (requested_mm > 0),
   expires_at timestamptz NOT NULL,
   approved_at timestamptz,
   consumed_at timestamptz,
@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS integration_mobile_approvals (
   customer_name text
 );
 ALTER TABLE integration_mobile_approvals ADD COLUMN IF NOT EXISTS customer_name text;
+ALTER TABLE integration_mobile_approvals ALTER COLUMN requested_mm DROP NOT NULL;
+ALTER TABLE integration_mobile_approvals ADD COLUMN IF NOT EXISTS session_expires_at timestamptz;
 CREATE INDEX IF NOT EXISTS integration_mobile_approvals_machine_idx
   ON integration_mobile_approvals(machine_id, approved_at DESC) WHERE approved_at IS NOT NULL;
 COMMIT;

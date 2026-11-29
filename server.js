@@ -163,7 +163,8 @@ function machineRoute(path, operation, handler) {
 const keyHash = key => createHash('sha256').update(key).digest('hex');
 
 machineRoute('/v1/mobile-challenges', 'mobile_challenge', async req => {
-  const mm = amount(req.body?.requestedMeters, 100_000_000);
+  if (req.body?.purpose != null && req.body.purpose !== 'session') throw fault(400, 'INVALID_CHALLENGE');
+  const mm = req.body?.purpose === 'session' ? null : amount(req.body?.requestedMeters, 100_000_000);
   await balance(req);
   const id = randomUUID();
   const qr = QRCode.create(`ima:approve:${id}`, { errorCorrectionLevel: 'M' }).modules;
@@ -176,11 +177,14 @@ machineRoute('/v1/mobile-challenges', 'mobile_challenge', async req => {
 machineRoute('/v1/mobile-challenges/status', 'mobile_status', async req => {
   const id = req.body?.challengeId;
   if (typeof id !== 'string' || !uuid.test(id)) throw fault(400, 'INVALID_CHALLENGE');
-  const { rows: [challenge] } = await pool.query(`SELECT approved_at, consumed_at, expires_at <= now() AS expired
+  const { rows: [challenge] } = await pool.query(`SELECT approved_at, consumed_at,
+    floor(EXTRACT(EPOCH FROM session_expires_at-now()))::int AS session_seconds,
+    COALESCE(session_expires_at, expires_at) <= now() AS expired
     FROM integration_mobile_approvals WHERE id=$1 AND machine_id=$2 AND machine_key_hash=$3`,
     [id, req.machineId, keyHash(req.machineKey)]);
   if (!challenge) throw fault(404, 'CHALLENGE_NOT_FOUND');
-  return { state: challenge.consumed_at ? 'used' : challenge.expired ? 'expired' : challenge.approved_at ? 'approved' : 'pending' };
+  return { state: challenge.consumed_at ? 'used' : challenge.expired ? 'expired' : challenge.approved_at ? 'approved' : 'pending',
+    ...(challenge.session_seconds > 0 ? { sessionValidForSeconds: challenge.session_seconds } : {}) };
 });
 
 async function appChallenge(req, reply) {
@@ -213,7 +217,9 @@ async function appChallenge(req, reply) {
 const mobileLimit = { config: { rateLimit: { max: 90, timeWindow: '1 minute' } } };
 app.get('/v1/mobile/approvals/:id', mobileLimit, async (req, reply) => {
   const { challenge, machine } = await appChallenge(req, reply);
-  return { machine, requestedMeters: Number(challenge.requested_mm) / 1000, approved: Boolean(challenge.approved_at) };
+  const session = challenge.requested_mm === null;
+  return { machine, purpose: session ? 'session' : 'lot', approved: Boolean(challenge.approved_at),
+    ...(session ? {} : { requestedMeters: Number(challenge.requested_mm) / 1000 }) };
 });
 app.post('/v1/mobile/approvals/:id', mobileLimit, async (req, reply) => {
   const { challenge, ownerName } = await appChallenge(req, reply);
@@ -225,6 +231,7 @@ app.post('/v1/mobile/approvals/:id', mobileLimit, async (req, reply) => {
       !Number.isFinite(accuracyMeters) || accuracyMeters < 0 || accuracyMeters > 10000 ||
       !Number.isFinite(age) || age > 60000 || age < -15000) throw fault(400, 'LOCATION_REQUIRED');
   const result = await pool.query(`UPDATE integration_mobile_approvals SET approved_at=now(),
+    session_expires_at=CASE WHEN requested_mm IS NULL THEN now()+interval '12 hours' END,
     latitude=$2, longitude=$3, accuracy_m=$4, captured_at=$5, customer_name=$6 WHERE id=$1 AND approved_at IS NULL
     AND consumed_at IS NULL AND expires_at>now() RETURNING id`,
     [req.params.id, latitude, longitude, accuracyMeters, new Date(fixTime), ownerName]);
@@ -235,12 +242,23 @@ app.post('/v1/mobile/approvals/:id', mobileLimit, async (req, reply) => {
 machineRoute('/v1/print-authorizations', 'authorize', async req => {
   const mm = amount(req.body?.requestedMeters, 100_000_000);
   const challenge = req.body?.challengeId;
-  if (challenge == null && qrRequiredMachines.has(req.machineId)) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
+  const session = req.body?.sessionId;
+  if (session != null && (challenge != null || typeof session !== 'string' || !uuid.test(session)))
+    throw fault(400, 'INVALID_CHALLENGE');
+  if (challenge == null && session == null && qrRequiredMachines.has(req.machineId)) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
   if (challenge != null && (typeof challenge !== 'string' || !uuid.test(challenge))) throw fault(400, 'INVALID_CHALLENGE');
   if (await balance(req) < mm / 1000) {
     return { authorized: false, code: 'INSUFFICIENT_BALANCE', message: 'Saldo insuficiente' };
   }
   req.printId = randomUUID();
+  if (session != null) {
+    const { rowCount } = await pool.query(`INSERT INTO integration_prints(id,machine_id,requested_mm)
+      SELECT $1,$2,$3 FROM integration_mobile_approvals WHERE id=$4 AND machine_id=$2
+        AND machine_key_hash=$5 AND requested_mm IS NULL AND approved_at IS NOT NULL AND session_expires_at>now()`,
+      [req.printId, req.machineId, mm, session, keyHash(req.machineKey)]);
+    if (!rowCount) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
+    return { authorized: true, printId: req.printId };
+  }
   if (challenge != null) {
     const { rows: [created] } = await pool.query(`WITH approved_challenge AS (
       SELECT id FROM integration_mobile_approvals WHERE id=$4 AND machine_id=$2 AND requested_mm=$3
