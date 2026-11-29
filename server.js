@@ -16,6 +16,7 @@ const pool = new pg.Pool({ connectionString: DATABASE_URL, connectionTimeoutMill
 const app = Fastify({ logger: true, disableRequestLogging: true, bodyLimit: 8192, genReqId: randomUUID });
 await app.register(rateLimit, { global: false });
 const dashboard = await readFile(new URL('./admin.html', import.meta.url), 'utf8');
+const dashboardObservability = await readFile(new URL('./admin-observability.js', import.meta.url), 'utf8');
 const loginPage = await readFile(new URL('./login.html', import.meta.url), 'utf8');
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const eventPattern = /^[a-z\d_-]{1,100}$/i;
@@ -270,16 +271,70 @@ const restricted = {
   },
   config: { rateLimit: { max: 60, timeWindow: '1 minute' } }
 };
+app.get('/admin/observability.js', restricted, (_, reply) => reply.type('application/javascript').send(dashboardObservability));
+app.get('/admin/observability', restricted, async req => {
+  const windows = { '15m': [15, 1], '1h': [60, 5], '24h': [1440, 60] };
+  const window = req.query.window ?? '1h';
+  if (typeof window !== 'string' || !Object.hasOwn(windows, window)) throw fault(400, 'INVALID_WINDOW');
+  const [minutes, bucket] = windows[window];
+  const [{ rows: traffic }, { rows: [pending] }] = await Promise.all([
+    pool.query(`SELECT date_bin(make_interval(mins => $2), created_at, TIMESTAMPTZ '2000-01-01') AS time,
+      direction, count(*)::int AS requests,
+      count(*) FILTER (WHERE status = 429)::int AS limited,
+      count(*) FILTER (WHERE status >= 500)::int AS failures,
+      count(*) FILTER (WHERE status = 409)::int AS conflicts,
+      count(*) FILTER (WHERE result_code = 'INSUFFICIENT_BALANCE' OR
+        (operation = 'authorize' AND request_json IS NOT NULL AND response_json->>'code' = 'INSUFFICIENT_BALANCE'))::int AS balance_refusals,
+      percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms
+      FROM integration_calls WHERE created_at >= now() - make_interval(mins => $1)
+      GROUP BY GROUPING SETS ((time, direction), (direction)) ORDER BY time NULLS FIRST, direction`, [minutes, bucket]),
+    pool.query(`SELECT count(*)::int AS events, count(DISTINCT print_id)::int AS prints
+      FROM integration_events WHERE confirmed_at IS NULL`)
+  ]);
+  return {
+    window, bucketMinutes: bucket, traffic, pending,
+    runtime: { uptimeSeconds: process.uptime(), rssBytes: process.memoryUsage().rss,
+      poolTotal: pool.totalCount, poolIdle: pool.idleCount, poolWaiting: pool.waitingCount }
+  };
+});
+
+app.get('/admin/machine-locations', restricted, async () => {
+  const { rows } = await pool.query(`SELECT machine_id, customer_name, latitude, longitude, updated_at,
+    (SELECT created_at FROM integration_calls c WHERE c.machine_id = m.machine_id AND c.direction = 'IN'
+      AND c.status BETWEEN 200 AND 299 ORDER BY c.id DESC LIMIT 1) AS last_seen_at
+    FROM integration_machine_locations m ORDER BY customer_name, machine_id LIMIT 1001`);
+  return { machines: rows.slice(0, 1000), truncated: rows.length > 1000 };
+});
+
+app.put('/admin/machine-locations/:id', restricted, async req => {
+  if (!uuid.test(req.params.id)) throw fault(400, 'INVALID_MACHINE_ID');
+  const { customerName, latitude, longitude } = req.body ?? {};
+  const name = typeof customerName === 'string' ? customerName.trim() : '';
+  if (!name || name.length > 160 || !Number.isFinite(latitude) || Math.abs(latitude) > 85 ||
+      !Number.isFinite(longitude) || Math.abs(longitude) > 180) throw fault(400, 'INVALID_LOCATION');
+  const { rows: [machine] } = await pool.query(`INSERT INTO integration_machine_locations
+    (machine_id, customer_name, latitude, longitude) VALUES ($1, $2, $3, $4)
+    ON CONFLICT (machine_id) DO UPDATE SET customer_name = EXCLUDED.customer_name,
+    latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude, updated_at = now()
+    RETURNING machine_id`, [req.params.id, name, latitude, longitude]);
+  return { machine };
+});
+
 app.get('/admin/calls', restricted, async req => {
   const machine = req.query.machine;
   if (machine && !uuid.test(machine)) throw fault(400, 'INVALID_MACHINE_ID');
   const before = req.query.before || null;
   const direction = req.query.direction || null;
+  const outcome = req.query.outcome || null;
+  if (outcome && !['conflict', 'failure', 'limited'].includes(outcome)) throw fault(400, 'INVALID_OUTCOME');
   if (direction && !['IN','OUT'].includes(direction)) throw fault(400, 'INVALID_DIRECTION');
   if (before && !/^\d{1,18}$/.test(before)) throw fault(400, 'INVALID_CURSOR');
   const { rows } = await pool.query(
-    'SELECT * FROM integration_calls WHERE ($1::uuid IS NULL OR machine_id=$1) AND ($2::bigint IS NULL OR id<$2) AND ($3::text IS NULL OR direction=$3) ORDER BY id DESC LIMIT 101',
-    [machine || null, before, direction]
+    `SELECT * FROM integration_calls WHERE ($1::uuid IS NULL OR machine_id=$1)
+      AND ($2::bigint IS NULL OR id<$2) AND ($3::text IS NULL OR direction=$3)
+      AND ($4::text IS NULL OR ($4='conflict' AND status=409) OR ($4='failure' AND status>=500)
+        OR ($4='limited' AND status=429)) ORDER BY id DESC LIMIT 101`,
+    [machine || null, before, direction, outcome]
   );
   const more = rows.length > 100;
   const calls = rows.slice(0, 100);

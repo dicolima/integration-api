@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IMA Integração | Chamadas</title>
+<title>IMA Integração | Painel administrativo</title>
 <style>
   * { box-sizing: border-box }
   body { margin: 0; background: #f5f7f6; color: #182823; font: 16px system-ui, sans-serif }
@@ -13,7 +13,7 @@
   h1 { margin-bottom: 5px }
   form, nav { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 24px 0 }
   label { display: grid; gap: 6px }
-  input, button { padding: 9px 12px; border: 1px solid #aabbb3; border-radius: 6px; font: inherit }
+  input, select, button { padding: 9px 12px; border: 1px solid #aabbb3; border-radius: 6px; font: inherit }
   input { width: min(370px, 75vw) }
   button { background: #16392d; color: white; cursor: pointer }
   button:disabled { opacity: .55; cursor: default }
@@ -23,6 +23,13 @@
   th { background: #eaf0ed }
   .error { color: #a42624 }
   .tabs button[aria-pressed="false"] { background: white; color: #16392d }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px }
+  .metrics div { background: white; border: 1px solid #d8e1dd; border-radius: 8px; padding: 14px }
+  .metrics dt { color: #3f5950 }
+  .metrics dd { margin: 5px 0 0; font-size: 1.35rem; font-weight: 700 }
+  #map { height: min(55vh, 490px); min-height: 290px; background: #e2ebe7; border: 1px solid #aabbb3; border-radius: 8px }
+  #map-form input { width: min(280px, 75vw) }
+  .map-popup { overflow-wrap: anywhere }
   summary { cursor: pointer; color: #16392d; font-weight: 600 }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 210px; max-width: 350px;
     background: #edf3ef; border-radius: 6px; padding: 10px; margin: 8px 0 }
@@ -34,6 +41,12 @@
   </form>
 </header>
 <main>
+  <nav class="tabs" aria-label="Painel administrativo">
+    <button type="button" data-panel="calls-panel" aria-pressed="true">Requisições</button>
+    <button type="button" data-panel="observability-panel" aria-pressed="false">Observabilidade</button>
+    <button type="button" data-panel="machines-panel" aria-pressed="false">Mapa de máquinas</button>
+  </nav>
+  <section id="calls-panel">
   <h1>Chamadas da integração</h1>
   <p>Confira a solicitação e a resposta de cada chamada. O ID da chamada permite localizar a mesma operação nas duas abas.</p>
   <nav class="tabs" aria-label="Conexões">
@@ -42,6 +55,10 @@
   </nav>
   <form id="filters">
     <label>ID da máquina <input id="machine" placeholder="Todas as máquinas"></label>
+    <label>Resultado HTTP <select id="outcome">
+      <option value="">Todos</option><option value="conflict">Conflitos (409)</option>
+      <option value="limited">Limite de requisições (429)</option><option value="failure">Falhas (5xx)</option>
+    </select></label>
     <button>Filtrar e atualizar</button>
   </form>
   <p id="status" role="status"></p>
@@ -50,11 +67,54 @@
     <tbody></tbody>
   </table></div>
   <nav><button id="first" type="button">Mais recentes</button><button id="next" type="button" disabled>Mais antigas</button></nav>
+  </section>
+  <section id="observability-panel" hidden>
+    <h1>Observabilidade</h1>
+    <form id="observability-form">
+      <label>Período <select id="time-window"><option value="15m">Últimos 15 minutos</option>
+        <option value="1h" selected>Última hora</option><option value="24h">Últimas 24 horas</option></select></label>
+      <button>Atualizar</button>
+    </form>
+    <p id="observability-status" role="status"></p>
+    <h2>Tráfego e latência</h2>
+    <div class="table"><table>
+      <thead><tr><th>Conexão</th><th>Requisições</th><th>Latência p95</th><th>HTTP 409</th><th>HTTP 429</th><th>HTTP 5xx</th><th>Saldo insuficiente</th></tr></thead>
+      <tbody id="traffic-totals"></tbody>
+    </table></div>
+    <h2>Estado atual da API</h2>
+    <dl class="metrics" id="runtime-metrics"></dl>
+    <h2>Tráfego por intervalo</h2>
+    <div class="table"><table>
+      <thead><tr><th>Início do intervalo</th><th>Conexão</th><th>Requisições</th><th>Latência p95</th><th>HTTP 409</th><th>HTTP 429</th><th>HTTP 5xx</th></tr></thead>
+      <tbody id="traffic-series"></tbody>
+    </table></div>
+  </section>
+  <section id="machines-panel" hidden>
+    <h1>Mapa de máquinas</h1>
+    <p>A localização é cadastrada manualmente por UUID. O último contato vem da auditoria da API.</p>
+    <form id="map-form">
+      <label>UUID da máquina <input id="location-id" required maxlength="36"></label>
+      <label>Nome do cliente <input id="location-customer" required maxlength="160"></label>
+      <label>Latitude <input id="location-latitude" type="number" step="any" min="-85" max="85" required></label>
+      <label>Longitude <input id="location-longitude" type="number" step="any" min="-180" max="180" required></label>
+      <button>Salvar localização</button>
+      <button id="reload-map" type="button">Atualizar lista</button>
+    </form>
+    <p id="location-status" role="status"></p>
+    <p id="map-status" role="status"></p>
+    <div id="map" aria-label="Mapa de localizações cadastradas"></div>
+    <h2>Localizações cadastradas</h2>
+    <div class="table"><table>
+      <thead><tr><th>Cliente</th><th>UUID</th><th>Latitude</th><th>Longitude</th><th>Último contato</th><th>Ação</th></tr></thead>
+      <tbody id="location-list"></tbody>
+    </table></div>
+  </section>
 </main>
 <script>
   const $ = selector => document.querySelector(selector);
   let next = null;
   let filter = '';
+  let outcome = '';
   let direction = 'IN';
   const tabs = [...document.querySelectorAll('[data-direction]')];
   const operationNames = { authorize: 'Autorização', consume: 'Consumo', balance: 'Saldo', close: 'Encerramento' };
@@ -83,6 +143,7 @@
       params.set('direction', direction);
       if (filter) params.set('machine', filter);
       if (before) params.set('before', before);
+      if (outcome) params.set('outcome', outcome);
       const response = await fetch('/admin/calls?' + params);
       if (response.status === 401) return window.location.replace('/');
       if (!response.ok) throw new Error(response.status === 400 ? 'Confira o ID da máquina.' : 'Não foi possível consultar as chamadas.');
@@ -118,6 +179,7 @@
   $('#filters').onsubmit = event => {
     event.preventDefault();
     filter = $('#machine').value.trim();
+    outcome = $('#outcome').value;
     load();
   };
   $('#first').onclick = () => load();
@@ -129,4 +191,5 @@
   };
   load();
 </script>
+<script src="/admin/observability.js" defer></script>
 </html>

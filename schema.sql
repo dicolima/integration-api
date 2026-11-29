@@ -29,4 +29,13 @@ ALTER TABLE integration_calls ADD COLUMN IF NOT EXISTS result_code text;
 ALTER TABLE integration_calls ADD COLUMN IF NOT EXISTS request_json jsonb;
 ALTER TABLE integration_calls ADD COLUMN IF NOT EXISTS response_json jsonb;
 CREATE INDEX IF NOT EXISTS integration_calls_direction_idx ON integration_calls(direction, id DESC);
+CREATE INDEX IF NOT EXISTS integration_calls_created_idx ON integration_calls(created_at);
+CREATE INDEX IF NOT EXISTS integration_events_pending_idx ON integration_events(print_id) WHERE confirmed_at IS NULL;
+CREATE TABLE IF NOT EXISTS integration_machine_locations (
+  machine_id uuid PRIMARY KEY,
+  customer_name text NOT NULL CHECK (char_length(customer_name) BETWEEN 1 AND 160),
+  latitude double precision NOT NULL CHECK (latitude BETWEEN -85 AND 85),
+  longitude double precision NOT NULL CHECK (longitude BETWEEN -180 AND 180),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
 COMMIT;

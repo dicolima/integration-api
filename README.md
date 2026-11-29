@@ -10,6 +10,14 @@ npm start
 
 A migração cria e atualiza as tabelas de impressões, eventos e auditoria. Abra a página inicial (`/`) e entre com `ADMIN_USER` e `ADMIN_PASSWORD`. O acesso é exclusivo do administrador configurado no ambiente. Após o login, o painel fica em `/admin`. A sessão expira após oito horas e pode ser encerrada no botão **Sair**. Publique o serviço atrás de HTTPS. O endpoint `/health` verifica a conexão. O painel tem abas para as duas conexões e permite filtrar por máquina, abrir os JSONs e correlacionar chamadas pelo ID da requisição. A auditoria guarda apenas campos conhecidos do protocolo e exclui os cabeçalhos, credenciais e campos livres. Chamadas anteriores à migração não têm JSON registrado.
 
+## Observabilidade e mapa
+
+Em **Requisições**, filtre por UUID e por conflitos (`409`), limites (`429`) ou falhas (`5xx`). Em **Observabilidade**, compare o volume e a latência p95 de cada conexão, veja os eventos pendentes e consulte o uso e a espera no pool de conexões da instância que respondeu. As janelas do histórico vêm da auditoria gravada. Os dados da instância são instantâneos e o painel não gera carga de teste.
+
+Em **Mapa de máquinas**, cadastre o UUID, o nome do cliente e as coordenadas manualmente. Um clique no mapa preenche latitude e longitude. Os dados do cadastro são guardados no banco da API e podem ser editados por UUID. O último contato corresponde à última chamada de entrada bem-sucedida registrada na auditoria. O mapa usa Leaflet e o mapa-base OpenStreetMap. A lista e o formulário podem ser usados quando o mapa-base estiver indisponível.
+
+Inclua `admin-observability.js` no repositório e execute `npm run db:migrate` antes de iniciar a versão atualizada. O cadastro de localização é informativo. A atribuição de créditos por máquina deve ser implementada no webservice responsável pelas compras e pelo saldo.
+
 ## Protocolo da perfiladeira
 
 Envie JSON com Content-Type application/json. Use Authorization Bearer com a chave cadastrada no webservice e x-machine-id com o UUID da máquina em cada chamada. Na autorização, machineId também pode ser enviado no JSON.
