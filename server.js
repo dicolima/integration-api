@@ -276,6 +276,28 @@ machineRoute('/v1/print-authorizations', 'authorize', async req => {
   return { authorized: true, printId: req.printId };
 });
 
+machineRoute('/v1/fabrication-orders/release', 'fabrication_release', async req => {
+  const { orderId, sha256, requestedMeters, sessionId } = req.body ?? {};
+  if (typeof orderId !== 'string' || !uuid.test(orderId) ||
+      typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw fault(400, 'INVALID_ORDER');
+  const mm = amount(requestedMeters, 100_000_000);
+  if (sessionId == null && qrRequiredMachines.has(req.machineId)) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
+  if (sessionId != null) {
+    if (typeof sessionId !== 'string' || !uuid.test(sessionId)) throw fault(400, 'INVALID_CHALLENGE');
+    const { rowCount } = await pool.query(
+      'SELECT 1 FROM integration_mobile_approvals WHERE id=$1 AND machine_id=$2 AND machine_key_hash=$3 AND requested_mm IS NULL AND approved_at IS NOT NULL AND session_expires_at>now()',
+      [sessionId, req.machineId, keyHash(req.machineKey)]
+    );
+    if (!rowCount) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
+  }
+  const result = await remote(req, 'consume', {
+    eventId: 'fabrication:' + orderId.toLowerCase(), meters: mm / 1000,
+    source: { system: 'fabrication-release', orderId: orderId.toLowerCase(), sha256 }
+  });
+  if (result.accepted !== true) throw fault(502, 'DEBIT_NOT_CONFIRMED');
+  return { accepted: true, remainingMeters: Number.isFinite(result.balanceMeters) ? result.balanceMeters : await balance(req) };
+});
+
 machineRoute('/v1/balance', 'balance', async req => ({
   balanceMeters: await balance(req)
 }));
