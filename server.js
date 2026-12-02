@@ -92,6 +92,9 @@ async function remote(req, operation, payload) {
     received = await response.json().catch(() => null);
     if (status === 401 || status === 403) throw fault(status, 'MACHINE_REJECTED');
     if (status === 409 && operation === 'consume') throw fault(409, 'INSUFFICIENT_BALANCE', 'Saldo insuficiente');
+    if ((operation === 'fabrication-accept' || operation === 'fabrication-cancel') &&
+        ['FABRICATION_NOT_FOUND', 'FABRICATION_CANCELLED', 'FABRICATION_ALREADY_ACCEPTED', 'FABRICATION_LEGACY_ORDER'].includes(received?.code))
+      throw fault(status, received.code);
     if (!response.ok) throw fault(502, 'WEBSERVICE_UNAVAILABLE');
     if (!received) throw fault(502, 'INVALID_WEBSERVICE_RESPONSE');
     return received;
@@ -276,11 +279,7 @@ machineRoute('/v1/print-authorizations', 'authorize', async req => {
   return { authorized: true, printId: req.printId };
 });
 
-machineRoute('/v1/fabrication-orders/release', 'fabrication_release', async req => {
-  const { orderId, sha256, requestedMeters, sessionId } = req.body ?? {};
-  if (typeof orderId !== 'string' || !uuid.test(orderId) ||
-      typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw fault(400, 'INVALID_ORDER');
-  const mm = amount(requestedMeters, 100_000_000);
+async function requireFabricationSession(req, sessionId) {
   if (sessionId == null && qrRequiredMachines.has(req.machineId)) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
   if (sessionId != null) {
     if (typeof sessionId !== 'string' || !uuid.test(sessionId)) throw fault(400, 'INVALID_CHALLENGE');
@@ -290,13 +289,39 @@ machineRoute('/v1/fabrication-orders/release', 'fabrication_release', async req 
     );
     if (!rowCount) throw fault(403, 'MOBILE_APPROVAL_REQUIRED');
   }
+}
+
+machineRoute('/v1/fabrication-orders/release', 'fabrication_release', async req => {
+  const { orderId, sha256, requestedMeters, sessionId } = req.body ?? {};
+  if (typeof orderId !== 'string' || !uuid.test(orderId) ||
+      typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw fault(400, 'INVALID_ORDER');
+  const mm = amount(requestedMeters, 100_000_000);
+  await requireFabricationSession(req, sessionId);
   const result = await remote(req, 'consume', {
     eventId: 'fabrication:' + orderId.toLowerCase(), meters: mm / 1000,
-    source: { system: 'fabrication-release', orderId: orderId.toLowerCase(), sha256 }
+    source: { system: 'fabrication-release', orderId: orderId.toLowerCase(), sha256, fabricationState: 'approved' }
   });
+  if (result.code === 'FABRICATION_CANCELLED') throw fault(409, result.code);
   if (result.accepted !== true) throw fault(502, 'DEBIT_NOT_CONFIRMED');
   return { accepted: true, remainingMeters: Number.isFinite(result.balanceMeters) ? result.balanceMeters : await balance(req) };
 });
+
+for (const action of ['accept', 'cancel']) {
+  machineRoute('/v1/fabrication-orders/' + action, 'fabrication_' + action, async req => {
+    const { orderId, sha256, claimId, sessionId } = req.body ?? {};
+    if (typeof orderId !== 'string' || !uuid.test(orderId) ||
+        typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) ||
+        (action === 'accept' && (typeof claimId !== 'string' || !uuid.test(claimId))))
+      throw fault(400, 'INVALID_ORDER');
+    if (action === 'cancel') await requireFabricationSession(req, sessionId);
+    const result = await remote(req, 'fabrication-' + action,
+      { orderId, sha256, ...(action === 'accept' ? { claimId } : {}) });
+    if (action === 'accept' && result.accepted === true) return { accepted: true };
+    if (action === 'cancel' && result.cancelled === true && Number.isFinite(result.balanceMeters))
+      return { cancelled: true, refundedMeters: result.refundedMeters, balanceMeters: result.balanceMeters };
+    throw fault(502, 'INVALID_WEBSERVICE_RESPONSE');
+  });
+}
 
 machineRoute('/v1/balance', 'balance', async req => ({
   balanceMeters: await balance(req)
