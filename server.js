@@ -92,8 +92,8 @@ async function remote(req, operation, payload) {
     received = await response.json().catch(() => null);
     if (status === 401 || status === 403) throw fault(status, 'MACHINE_REJECTED');
     if (status === 409 && operation === 'consume') throw fault(409, 'INSUFFICIENT_BALANCE', 'Saldo insuficiente');
-    if ((operation === 'fabrication-accept' || operation === 'fabrication-cancel') &&
-        ['FABRICATION_NOT_FOUND', 'FABRICATION_CANCELLED', 'FABRICATION_ALREADY_ACCEPTED', 'FABRICATION_LEGACY_ORDER'].includes(received?.code))
+    if (operation.startsWith('fabrication-') &&
+        ['FABRICATION_NOT_FOUND', 'FABRICATION_CANCELLED', 'FABRICATION_ALREADY_ACCEPTED', 'FABRICATION_LEGACY_ORDER', 'FABRICATION_INVALID_SETTLEMENT', 'FABRICATION_SIMULATION_DISABLED'].includes(received?.code))
       throw fault(status, received.code);
     if (!response.ok) throw fault(502, 'WEBSERVICE_UNAVAILABLE');
     if (!received) throw fault(502, 'INVALID_WEBSERVICE_RESPONSE');
@@ -306,16 +306,20 @@ machineRoute('/v1/fabrication-orders/release', 'fabrication_release', async req 
   return { accepted: true, remainingMeters: Number.isFinite(result.balanceMeters) ? result.balanceMeters : await balance(req) };
 });
 
-for (const action of ['accept', 'cancel']) {
+for (const action of ['accept', 'cancel', 'settle-simulation']) {
   machineRoute('/v1/fabrication-orders/' + action, 'fabrication_' + action, async req => {
-    const { orderId, sha256, claimId, sessionId } = req.body ?? {};
+    const { orderId, sha256, claimId, sessionId, producedMm } = req.body ?? {};
     if (typeof orderId !== 'string' || !uuid.test(orderId) ||
         typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) ||
-        (action === 'accept' && (typeof claimId !== 'string' || !uuid.test(claimId))))
+        (action !== 'cancel' && (typeof claimId !== 'string' || !uuid.test(claimId))))
+      throw fault(400, 'INVALID_ORDER');
+    if (action === 'settle-simulation' && (!Number.isInteger(producedMm) || producedMm < 0 || producedMm > 100_000_000))
       throw fault(400, 'INVALID_ORDER');
     if (action === 'cancel') await requireFabricationSession(req, sessionId);
     const result = await remote(req, 'fabrication-' + action,
-      { orderId, sha256, ...(action === 'accept' ? { claimId } : {}) });
+      { orderId, sha256, ...(action !== 'cancel' ? { claimId } : {}), ...(action === 'settle-simulation' ? { producedMm } : {}) });
+    if (action === 'settle-simulation' && result.settled === true && Number.isFinite(result.balanceMeters) && Number.isFinite(result.refundedMeters))
+      return { settled: true, refundedMeters: result.refundedMeters, balanceMeters: result.balanceMeters };
     if (action === 'accept' && result.accepted === true) return { accepted: true };
     if (action === 'cancel' && result.cancelled === true && Number.isFinite(result.balanceMeters))
       return { cancelled: true, refundedMeters: result.refundedMeters, balanceMeters: result.balanceMeters };
